@@ -1,0 +1,1 @@
+"""SignalHunt backend package."""
