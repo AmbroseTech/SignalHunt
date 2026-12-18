@@ -76,10 +76,18 @@ export default function BillingPage() {
                 onClick={async () => {
                   setMsg(null);
                   try {
-                    await apiFetch("/billing/change-plan", {
+                    const res = await apiFetch<{
+                      requires_checkout?: boolean;
+                      checkout_url?: string | null;
+                    }>("/billing/change-plan", {
                       method: "POST",
                       body: JSON.stringify({ plan_slug: p.slug }),
                     });
+                    if (res.requires_checkout && res.checkout_url) {
+                      setMsg("Redirecting to secure checkout...");
+                      window.location.href = res.checkout_url;
+                      return;
+                    }
                     setMsg(`Switched plan to ${p.name}.`);
                     refetch();
                   } catch (err) {

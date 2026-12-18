@@ -1,0 +1,117 @@
+name: Deploy SignalHunt
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_ollama:
+        description: "Enable optional Ollama local AI profile"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to Production Host via SSH
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Verify required deployment secrets are configured
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        run: |
+          for var in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY SECRET_KEY POSTGRES_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "ERROR: Required GitHub Secret '$var' is not configured." >&2
+              exit 1
+            fi
+          done
+
+      - name: Configure SSH key
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+
+      - name: Sync repository, write .env securely, and run deploy.sh
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/signalhunt' }}
+          APP_PUBLIC_URL: ${{ secrets.APP_PUBLIC_URL || 'http://localhost' }}
+          CORS_ORIGINS: ${{ secrets.CORS_ORIGINS || 'http://localhost' }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          BILLING_MODE: ${{ secrets.BILLING_MODE || 'production' }}
+          PAYMENT_PROVIDER: ${{ secrets.PAYMENT_PROVIDER || 'pesapal' }}
+          PESAPAL_ENV: ${{ secrets.PESAPAL_ENV || 'live' }}
+          PESAPAL_CONSUMER_KEY: ${{ secrets.PESAPAL_CONSUMER_KEY }}
+          PESAPAL_CONSUMER_SECRET: ${{ secrets.PESAPAL_CONSUMER_SECRET }}
+          PESAPAL_IPN_ID: ${{ secrets.PESAPAL_IPN_ID }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT || '587' }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM_EMAIL: ${{ secrets.SMTP_FROM_EMAIL || 'noreply@signalhunt.example' }}
+          GITHUB_TOKEN_COLLECTOR: ${{ secrets.COLLECTOR_GITHUB_TOKEN }}
+          AI_PROVIDER: ${{ inputs.enable_ollama && 'ollama' || 'deterministic' }}
+        run: |
+          ssh -i ~/.ssh/deploy_key "${DEPLOY_USER}@${DEPLOY_HOST}" bash -s <<'REMOTE_EOF'
+            set -euo pipefail
+            mkdir -p "${DEPLOY_PATH:-/opt/signalhunt}"
+            cd "${DEPLOY_PATH:-/opt/signalhunt}"
+            if [ ! -d .git ]; then
+              git clone https://github.com/AmbroseTech/SignalHunt.git .
+            else
+              git fetch origin main
+              git reset --hard origin/main
+            fi
+          REMOTE_EOF
+
+          ssh -i ~/.ssh/deploy_key "${DEPLOY_USER}@${DEPLOY_HOST}" "cat > '${DEPLOY_PATH}/.env' && chmod 600 '${DEPLOY_PATH}/.env'" <<ENV_EOF
+          APP_NAME=SignalHunt
+          APP_ENV=production
+          APP_DEBUG=false
+          APP_PUBLIC_URL=${APP_PUBLIC_URL}
+          API_PREFIX=/api/v1
+          LOG_LEVEL=INFO
+          SECRET_KEY=${SECRET_KEY}
+          CORS_ORIGINS=${CORS_ORIGINS}
+          POSTGRES_USER=signalhunt
+          POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+          POSTGRES_DB=signalhunt
+          DATABASE_URL=postgresql+psycopg://signalhunt:${POSTGRES_PASSWORD}@postgres:5432/signalhunt
+          REDIS_URL=redis://redis:6379/0
+          CELERY_BROKER_URL=redis://redis:6379/1
+          CELERY_RESULT_BACKEND=redis://redis:6379/2
+          AI_PROVIDER=${AI_PROVIDER}
+          GITHUB_TOKEN=${GITHUB_TOKEN_COLLECTOR}
+          BILLING_MODE=${BILLING_MODE}
+          PAYMENT_PROVIDER=${PAYMENT_PROVIDER}
+          PESAPAL_ENV=${PESAPAL_ENV}
+          PESAPAL_CONSUMER_KEY=${PESAPAL_CONSUMER_KEY}
+          PESAPAL_CONSUMER_SECRET=${PESAPAL_CONSUMER_SECRET}
+          PESAPAL_IPN_ID=${PESAPAL_IPN_ID}
+          SMTP_HOST=${SMTP_HOST}
+          SMTP_PORT=${SMTP_PORT}
+          SMTP_USERNAME=${SMTP_USERNAME}
+          SMTP_PASSWORD=${SMTP_PASSWORD}
+          SMTP_FROM_EMAIL=${SMTP_FROM_EMAIL}
+          ALLOW_SAMPLE_DATA_SEED=false
+          NEXT_PUBLIC_API_URL=${APP_PUBLIC_URL}/api/v1
+          NEXT_PUBLIC_APP_URL=${APP_PUBLIC_URL}
+          INTERNAL_API_URL=http://backend:8000/api/v1
+          ENV_EOF
+
+          ssh -i ~/.ssh/deploy_key "${DEPLOY_USER}@${DEPLOY_HOST}" "cd '${DEPLOY_PATH}' && chmod +x infrastructure/scripts/deploy.sh && ./infrastructure/scripts/deploy.sh"

@@ -45,7 +45,22 @@ class Settings(BaseSettings):
 
     # Billing & Sample data
     billing_mode: str = "development"
+    payment_provider: str = "local_dev"
+    pesapal_env: str = "sandbox"
+    pesapal_consumer_key: str = ""
+    pesapal_consumer_secret: str = ""
+    pesapal_ipn_id: str = ""
+    pesapal_callback_url: str = ""
+    pesapal_ipn_url: str = ""
     allow_sample_data_seed: bool = True
+
+    # Optional SMTP Email Delivery
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = "noreply@signalhunt.example"
+    smtp_use_tls: bool = True
 
     # Rate limits
     rate_limit_auth_per_minute: int = 20

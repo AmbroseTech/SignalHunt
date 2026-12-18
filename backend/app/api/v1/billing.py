@@ -1,8 +1,11 @@
-"""SaaS Subscription Plans, Entitlements, and Local Development Billing endpoints."""
-from fastapi import APIRouter, Depends, HTTPException, status
+"""SaaS Subscription Plans, Entitlements, Checkout, and Background Payment IPN endpoints."""
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.billing.pesapal import PaymentGatewayError
 from app.billing.provider import get_billing_provider, get_user_entitlements
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -56,7 +59,6 @@ def get_my_subscription(user: User = Depends(get_current_user), db: Session = De
         "plan_slug": sub.plan.slug if sub.plan else "free",
         "plan_name": sub.plan.name if sub.plan else "Free",
         "status": sub.status,
-        "provider": sub.provider,
         "is_development_mode": sub.is_development_mode,
         "current_period_end": sub.current_period_end.isoformat() if sub.current_period_end else None,
         "entitlements": entitlements,
@@ -74,16 +76,76 @@ def change_plan(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription plan not found")
     provider = get_billing_provider()
     try:
-        sub = provider.change_subscription(db, user.id, plan)
-    except RuntimeError as exc:
+        result = provider.change_subscription(db, user, plan)
+    except (PaymentGatewayError, RuntimeError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    sub = result.subscription
     return {
         "id": sub.id,
         "plan_slug": plan.slug,
         "plan_name": plan.name,
         "status": sub.status,
         "is_development_mode": sub.is_development_mode,
+        "requires_checkout": result.requires_checkout,
+        "checkout_url": result.checkout_url,
         "entitlements": plan.entitlements,
+    }
+
+
+@router.get("/verify-payment")
+def verify_payment(
+    order_tracking_id: str = Query(..., min_length=4, max_length=128),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    provider = get_billing_provider()
+    try:
+        sub = provider.confirm_payment(db, order_tracking_id)
+    except (PaymentGatewayError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    if sub is None or sub.user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment order not found")
+    return {
+        "id": sub.id,
+        "status": sub.status,
+        "plan_slug": sub.plan.slug if sub.plan else "free",
+        "entitlements": get_user_entitlements(db, user.id),
+    }
+
+
+@router.api_route("/webhook/ipn", methods=["GET", "POST"])
+async def payment_ipn_callback(
+    request: Request,
+    OrderTrackingId: Optional[str] = Query(default=None),
+    OrderMerchantReference: Optional[str] = Query(default=None),
+    OrderNotificationType: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict:
+    tracking_id = OrderTrackingId
+    merchant_ref = OrderMerchantReference
+    notification_type = OrderNotificationType or "IPNCHANGE"
+    if not tracking_id and request.method == "POST":
+        try:
+            body = await request.json()
+            tracking_id = body.get("OrderTrackingId") or body.get("order_tracking_id")
+            merchant_ref = body.get("OrderMerchantReference") or merchant_ref
+            notification_type = body.get("OrderNotificationType") or notification_type
+        except Exception:
+            pass
+    if not tracking_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing OrderTrackingId")
+
+    provider = get_billing_provider()
+    try:
+        sub = provider.confirm_payment(db, tracking_id)
+    except (PaymentGatewayError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+    return {
+        "orderNotificationType": notification_type,
+        "orderTrackingId": tracking_id,
+        "orderMerchantReference": merchant_ref or "",
+        "status": 200 if sub is not None else 404,
     }
 
 
@@ -95,6 +157,6 @@ def cancel_subscription(user: User = Depends(get_current_user), db: Session = De
     provider = get_billing_provider()
     try:
         sub = provider.cancel_subscription(db, sub)
-    except RuntimeError as exc:
+    except (PaymentGatewayError, RuntimeError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     return {"id": sub.id, "status": sub.status}
