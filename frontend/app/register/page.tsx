@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { z } from "zod";
 import { Radar } from "lucide-react";
+import { GoogleSignInButton } from "@/components/GoogleSignInButton";
 import { useAuth } from "@/lib/auth";
 
 const registerSchema = z.object({
@@ -58,7 +59,17 @@ export default function RegisterPage() {
           </div>
         )}
 
-        <form onSubmit={onSubmit} className="mt-6 space-y-4">
+        <div className="mt-6">
+          <GoogleSignInButton label="Sign up with Google" onError={setError} />
+        </div>
+
+        <div className="my-5 flex items-center gap-3 text-xs text-slate-500">
+          <div className="h-px flex-1 bg-slate-800" />
+          <span>or sign up with email</span>
+          <div className="h-px flex-1 bg-slate-800" />
+        </div>
+
+        <form onSubmit={onSubmit} className="space-y-4">
           <div>
             <label htmlFor="fullName" className="block text-sm font-medium mb-1">Full name</label>
             <input

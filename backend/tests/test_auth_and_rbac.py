@@ -1,5 +1,10 @@
-"""Authentication, refresh token rotation, and RBAC tests."""
+"""Authentication, refresh token rotation, Google OAuth, and RBAC tests."""
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
+
 from fastapi.testclient import TestClient
+
+from app.core.config import get_settings
 
 
 def test_register_login_refresh_rotation_and_logout(client: TestClient):
@@ -78,3 +83,87 @@ def test_profile_update_and_data_export(client: TestClient):
     exp = client.get("/api/v1/auth/export-data", headers=headers)
     assert exp.status_code == 200
     assert exp.json()["user"]["email"] == "privacy@example.com"
+
+
+def test_google_oauth_unconfigured_returns_honest_state(client: TestClient, monkeypatch):
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+    get_settings.cache_clear()
+    try:
+        res = client.get("/api/v1/auth/google/url")
+        assert res.status_code == 200
+        assert res.json() == {"configured": False, "auth_url": None}
+    finally:
+        get_settings.cache_clear()
+
+
+def test_google_oauth_url_and_callback_creates_and_logs_in_user(client: TestClient, monkeypatch):
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-google-client-id")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-google-client-secret")
+    get_settings.cache_clear()
+    try:
+        url_resp = client.get(
+            "/api/v1/auth/google/url",
+            params={"redirect_uri": "http://localhost:3000/auth/google/callback"},
+        )
+        assert url_resp.status_code == 200
+        payload = url_resp.json()
+        assert payload["configured"] is True
+        auth_url = payload["auth_url"]
+        assert auth_url.startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+
+        state = parse_qs(urlparse(auth_url).query)["state"][0]
+
+        # Invalid CSRF state rejected
+        bad = client.post(
+            "/api/v1/auth/google/callback",
+            json={"code": "mock-auth-code", "state": "invalid-state-token-12345"},
+        )
+        assert bad.status_code == 400
+
+        token_resp = MagicMock()
+        token_resp.raise_for_status.return_value = None
+        token_resp.json.return_value = {"access_token": "google-access-token"}
+
+        info_resp = MagicMock()
+        info_resp.raise_for_status.return_value = None
+        info_resp.json.return_value = {
+            "sub": "google-sub-12345",
+            "email": "google.founder@example.com",
+            "email_verified": True,
+            "name": "Google Founder",
+        }
+
+        with patch("app.security.google_oauth.httpx.Client") as mock_client_cls:
+            mock_client = mock_client_cls.return_value.__enter__.return_value
+            mock_client.post.return_value = token_resp
+            mock_client.get.return_value = info_resp
+
+            # First login creates verified user and issues tokens
+            cb1 = client.post(
+                "/api/v1/auth/google/callback",
+                json={
+                    "code": "mock-auth-code-1",
+                    "state": state,
+                    "redirect_uri": "http://localhost:3000/auth/google/callback",
+                },
+            )
+            assert cb1.status_code == 200
+            data1 = cb1.json()
+            assert data1["user"]["email"] == "google.founder@example.com"
+            assert data1["user"]["is_verified"] is True
+            assert data1["access_token"]
+
+            # Second login reuses existing user
+            cb2 = client.post(
+                "/api/v1/auth/google/callback",
+                json={
+                    "code": "mock-auth-code-2",
+                    "state": state,
+                    "redirect_uri": "http://localhost:3000/auth/google/callback",
+                },
+            )
+            assert cb2.status_code == 200
+            assert cb2.json()["user"]["id"] == data1["user"]["id"]
+    finally:
+        get_settings.cache_clear()

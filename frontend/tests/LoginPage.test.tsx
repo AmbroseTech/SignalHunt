@@ -12,8 +12,9 @@ vi.mock("@/lib/auth", () => ({
 }));
 
 describe("LoginPage", () => {
-  it("validates email input before submitting", () => {
+  it("renders Continue with Google button and validates email input before submitting", () => {
     render(<LoginPage />);
+    expect(screen.getByRole("button", { name: /Continue with Google/i })).toBeInTheDocument();
     const emailInput = screen.getByLabelText(/Email/i);
     fireEvent.change(emailInput, { target: { value: "not-an-email" } });
     fireEvent.submit(emailInput.closest("form")!);

@@ -1,7 +1,9 @@
 """Authentication, session management, refresh token rotation, and user data export/deletion."""
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,11 +15,24 @@ from app.models.user import RefreshToken, Role, User, UserProfile
 from app.models.workspace import SavedOpportunity, ValidationProject, Watchlist
 from app.schemas.common import LoginRequest, ProfileUpdateRequest, RefreshRequest, RegisterRequest
 from app.security.deps import get_current_user
+from app.security.google_oauth import (
+    GoogleOAuthError,
+    build_google_auth_url,
+    exchange_code_for_userinfo,
+    is_google_oauth_configured,
+    verify_oauth_state,
+)
 from app.security.passwords import generate_secure_token, hash_password, hash_token, verify_password
 from app.security.rate_limit import client_ip, rate_limiter
 from app.security.tokens import create_access_token
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+
+class GoogleCallbackRequest(BaseModel):
+    code: str = Field(min_length=4, max_length=2048)
+    state: str = Field(min_length=10, max_length=2048)
+    redirect_uri: Optional[str] = Field(default=None, max_length=512)
 
 
 def _serialize_user(user: User) -> dict:
@@ -256,3 +271,98 @@ def delete_my_account(user: User = Depends(get_current_user), db: Session = Depe
     user.deleted_at = datetime.now(timezone.utc)
     db.commit()
     return {"status": "account_deleted"}
+
+
+@router.get("/google/url")
+def get_google_oauth_url(
+    redirect_uri: Optional[str] = Query(default=None, max_length=512),
+) -> dict:
+    if not is_google_oauth_configured():
+        return {"configured": False, "auth_url": None}
+    return {
+        "configured": True,
+        "auth_url": build_google_auth_url(redirect_uri_override=redirect_uri),
+    }
+
+
+@router.post("/google/callback")
+def google_oauth_callback(
+    payload: GoogleCallbackRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict:
+    settings = get_settings()
+    rate_limiter.check(f"auth:google:{client_ip(request)}", settings.rate_limit_auth_per_minute)
+
+    if not is_google_oauth_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google sign-in is not configured on this server.",
+        )
+
+    try:
+        verify_oauth_state(payload.state)
+        info = exchange_code_for_userinfo(payload.code, redirect_uri_override=payload.redirect_uri)
+    except GoogleOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    if not info.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your Google account email address must be verified to sign in.",
+        )
+
+    user = db.scalar(select(User).where(User.email == info.email, User.deleted_at.is_(None)))
+    action = "auth.google_login"
+
+    if user is None:
+        action = "auth.google_register"
+        free_role = db.scalar(select(Role).where(Role.name == "free"))
+        if free_role is None:
+            free_role = Role(name="free", description="Free tier registered user")
+            db.add(free_role)
+            db.flush()
+
+        user = User(
+            email=info.email,
+            password_hash=hash_password(generate_secure_token(32)),
+            full_name=info.full_name,
+            role_id=free_role.id,
+            is_active=True,
+            is_verified=True,
+        )
+        db.add(user)
+        db.flush()
+        db.add(UserProfile(user_id=user.id))
+
+        free_plan = db.scalar(select(SubscriptionPlan).where(SubscriptionPlan.slug == "free"))
+        if free_plan:
+            db.add(
+                Subscription(
+                    user_id=user.id,
+                    plan_id=free_plan.id,
+                    status="active",
+                    provider="local_dev" if settings.billing_mode == "development" else "gateway",
+                    is_development_mode=(settings.billing_mode == "development"),
+                )
+            )
+    else:
+        if not user.is_active:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is suspended")
+        if not user.is_verified:
+            user.is_verified = True
+        if not user.full_name and info.full_name:
+            user.full_name = info.full_name
+
+    db.add(
+        AuditLog(
+            actor_user_id=user.id,
+            action=action,
+            target_type="user",
+            target_id=user.id,
+            ip_address=client_ip(request),
+        )
+    )
+    db.commit()
+    db.refresh(user)
+    return _issue_session_tokens(db, user)

@@ -51,6 +51,7 @@ Configure these **GitHub Repository / Environment (`production`) Secrets**:
 | `PESAPAL_CONSUMER_SECRET` | For paid plans | Server-side payment gateway consumer secret |
 | `PESAPAL_IPN_ID` | Optional | Pre-registered IPN ID (auto-registered if omitted) |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM_EMAIL` | Optional | Email notifications |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Optional | Enables "Continue with Google" OAuth 2.0 sign-in (`/auth/google/callback`) |
 | `COLLECTOR_GITHUB_TOKEN` | Optional | Higher GitHub API rate limits for public issue discovery |
 
 Then trigger **Actions → Deploy SignalHunt → Run workflow**.

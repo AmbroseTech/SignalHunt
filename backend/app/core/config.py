@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 14
     cors_origins: str = "http://localhost,http://localhost:3000,http://127.0.0.1:3000"
 
+    # Google OAuth 2.0 (optional)
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = ""
+
     # Database
     database_url: str = "sqlite:///./signalhunt_local.db"
 
